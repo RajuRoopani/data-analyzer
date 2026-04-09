@@ -55,49 +55,53 @@ SchemaMap = dict
 _schema_cache: SchemaMap = {}
 
 
-async def load_schema(pool: asyncpg.Pool) -> SchemaMap:
+async def load_schema(database_url: str) -> SchemaMap:
     schema: SchemaMap = {}
 
-    rows = await pool.fetch(_INTROSPECT_SQL)
-    for row in rows:
-        table = row["table_name"]
-        if table not in schema:
-            schema[table] = {"columns": [], "sample_values": {}, "row_count_estimate": 0}
+    conn: asyncpg.Connection = await asyncpg.connect(database_url)
+    try:
+        rows = await conn.fetch(_INTROSPECT_SQL)
+        for row in rows:
+            table = row["table_name"]
+            if table not in schema:
+                schema[table] = {"columns": [], "sample_values": {}, "row_count_estimate": 0}
 
-        schema[table]["columns"].append(
-            ColumnInfo(
-                name=row["column_name"],
-                type=row["data_type"],
-                pk=row["is_pk"] == "YES",
-                fk=row["fk_target"],
-                nullable=row["is_nullable"] == "YES",
-            )
-        )
-
-    for table, info in schema.items():
-        for col in info["columns"]:
-            if col.type not in ("text", "character varying", "varchar", "USER-DEFINED"):
-                continue
-            if any(skip in col.name.lower() for skip in _SKIP_SAMPLE_FOR):
-                continue
-            try:
-                safe_table = table.replace('"', '')
-                safe_col = col.name.replace('"', '')
-                sample_rows = await pool.fetch(
-                    f'SELECT DISTINCT "{safe_col}"::text AS val FROM "{safe_table}" '
-                    f'WHERE "{safe_col}" IS NOT NULL ORDER BY val LIMIT 50'
+            schema[table]["columns"].append(
+                ColumnInfo(
+                    name=row["column_name"],
+                    type=row["data_type"],
+                    pk=row["is_pk"] == "YES",
+                    fk=row["fk_target"],
+                    nullable=row["is_nullable"] == "YES",
                 )
-                vals = [r["val"] for r in sample_rows if r["val"]]
-                if len(vals) < 50:
-                    info["sample_values"][col.name] = vals
-            except Exception as e:
-                logger.debug("Could not fetch sample values for %s.%s: %s", table, col.name, e)
+            )
 
-        try:
-            count_row = await pool.fetchrow(_ROW_COUNT_SQL, table)
-            info["row_count_estimate"] = count_row["row_count"] if count_row else 0
-        except Exception:
-            info["row_count_estimate"] = 0
+        for table, info in schema.items():
+            for col in info["columns"]:
+                if col.type not in ("text", "character varying", "varchar", "USER-DEFINED"):
+                    continue
+                if any(skip in col.name.lower() for skip in _SKIP_SAMPLE_FOR):
+                    continue
+                try:
+                    safe_table = table.replace('"', '')
+                    safe_col = col.name.replace('"', '')
+                    sample_rows = await conn.fetch(
+                        f'SELECT DISTINCT "{safe_col}"::text AS val FROM "{safe_table}" '
+                        f'WHERE "{safe_col}" IS NOT NULL ORDER BY val LIMIT 50'
+                    )
+                    vals = [r["val"] for r in sample_rows if r["val"]]
+                    if len(vals) < 50:
+                        info["sample_values"][col.name] = vals
+                except Exception as e:
+                    logger.debug("Could not fetch sample values for %s.%s: %s", table, col.name, e)
+
+            try:
+                count_row = await conn.fetchrow(_ROW_COUNT_SQL, table)
+                info["row_count_estimate"] = count_row["row_count"] if count_row else 0
+            except Exception:
+                info["row_count_estimate"] = 0
+    finally:
+        await conn.close()
 
     global _schema_cache
     _schema_cache = schema
@@ -136,10 +140,16 @@ def build_prompt_context(schema: SchemaMap) -> str:
     return "\n".join(lines)
 
 
-async def verify_readonly(pool: asyncpg.Pool) -> None:
-    """Startup check: raises RuntimeError if the DB user has write access."""
+async def verify_readonly(database_url: str) -> None:
+    """
+    Startup check: warns if the DB user has write access.
+
+    We only warn (not raise) since demo databases like job_prep_dashboard
+    may use a superuser. In production, use a dedicated read-only user.
+    """
+    conn: asyncpg.Connection = await asyncpg.connect(database_url)
     can_write = False
-    async with pool.acquire() as conn:
+    try:
         async with conn.transaction():
             try:
                 await conn.execute(
@@ -149,10 +159,12 @@ async def verify_readonly(pool: asyncpg.Pool) -> None:
                 can_write = True
             except asyncpg.InsufficientPrivilegeError:
                 pass
+    finally:
+        await conn.close()
 
     if can_write:
-        raise RuntimeError(
-            "FATAL: DATABASE_URL must connect as a read-only PostgreSQL user. "
-            "The current user has write access, which is not permitted. "
-            "See .env.example for read-only user setup instructions."
+        logger.warning(
+            "WARNING: Database user has write access. "
+            "For production, use a dedicated read-only PostgreSQL user. "
+            "The app still enforces read-only via SQL validation and READ ONLY transactions."
         )

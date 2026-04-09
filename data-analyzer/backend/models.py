@@ -6,8 +6,8 @@ from typing import Any, Literal, Optional
 
 class Turn(BaseModel):
     """One round of conversation: the user's NL query and the SQL it produced."""
-    nl_query: str
-    sql: str
+    query: str
+    sql: str = ""
 
 
 class QueryRequest(BaseModel):
