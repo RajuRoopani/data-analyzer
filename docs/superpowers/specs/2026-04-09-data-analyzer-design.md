@@ -12,7 +12,8 @@ A standalone web application that lets a business analyst connect their PostgreS
 **User:** Business analyst who knows the data domain but does not write SQL.  
 **Database:** PostgreSQL (external Docker or remote service).  
 **Delivery:** Standalone local web app (no cloud hosting, no auth).  
-**Persistence:** Session-only. Export to JSON snapshot for reload. No server-side dashboard storage.
+**Persistence:** Session-only. Export to JSON snapshot for reload. No server-side dashboard storage.  
+**Hard constraint:** The system is read-only at every layer. Users can visualize data but cannot insert, update, delete, or alter the database in any way — by design, not just by policy.
 
 ---
 
@@ -160,15 +161,19 @@ A compact text block — not raw SQL — summarising table names, column names +
 
 4. **Execute via read-only connection:** `asyncpg` connection pool using a read-only PostgreSQL user. Returns rows + column names + inferred types.
 
-### Safety layers (defense in depth)
+### Read-only guarantee — three independent layers
 
-| Layer | What it catches |
-|---|---|
-| SQL validator (sqlparse) | DDL, DML, stacked statements, system tables |
-| Automatic LIMIT 1000 | Runaway queries on large tables |
-| Read-only DB user | All writes rejected at DB level regardless of validator |
+The system enforces read-only access at three separate layers. All three must be defeated simultaneously for a write to reach the database — this is treated as an impossibility in normal operation.
 
-**Key rule:** Even if the validator is bypassed, the DB rejects writes. Two independent layers.
+| Layer | Mechanism | What it blocks |
+|---|---|---|
+| **1. LLM system prompt** | Claude instructed: "You may only generate SELECT statements. Any request that would require INSERT, UPDATE, DELETE, DROP, CREATE, ALTER, TRUNCATE, or GRANT must be refused with an explanation." | Prevents the model from generating write SQL in the first place |
+| **2. SQL validator (sqlparse)** | Parses every generated SQL before execution. Rejects: non-SELECT statements, DDL, DML, stacked statements (`;` mid-query), CTEs containing writes, system catalog access (`pg_*`), `COPY` commands | Catches any write SQL that the LLM produces regardless of prompt |
+| **3. Read-only database user** | The `DATABASE_URL` must use a PostgreSQL user granted only `SELECT` on the `public` schema. The DB itself rejects any write attempt at the connection level. | Last line of defence — write attempts fail at the DB even if both layers above are bypassed |
+
+**Startup check:** On startup, the backend verifies that the connected DB user cannot write by attempting `INSERT INTO _readonly_check_ VALUES (1)` in a transaction that is immediately rolled back. If the attempt succeeds (meaning the user has write access), the server refuses to start and logs: `FATAL: DATABASE_URL must connect as a read-only user. Writes are not permitted.`
+
+**User-facing:** If a user makes a request that would require writing ("delete all orders from last year", "update the price of item X"), the system responds: "This app is read-only — it can only visualize your data, not change it." No SQL is generated.
 
 ### Conversation context
 
@@ -405,11 +410,22 @@ LOG_LEVEL=INFO                   # DEBUG to see full prompts
 PORT=8000
 ```
 
-**Database user setup:**
+**Required: read-only database user setup**
+
+The `DATABASE_URL` must use a user with `SELECT`-only privileges. The app will refuse to start if the connected user has write access.
+
 ```sql
-CREATE USER readonly_user WITH PASSWORD 'password';
+-- Run as a superuser on your PostgreSQL instance
+CREATE USER readonly_user WITH PASSWORD 'your-password';
 GRANT CONNECT ON DATABASE mydb TO readonly_user;
 GRANT USAGE ON SCHEMA public TO readonly_user;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO readonly_user;
+GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO readonly_user;
+-- Ensure future tables are also covered:
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO readonly_user;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON SEQUENCES TO readonly_user;
+-- Explicitly deny writes (belt-and-suspenders):
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public FROM readonly_user;
 ```
+
+Do **not** use a superuser, an admin user, or the database owner as the `DATABASE_URL` user. The app enforces this at startup.
